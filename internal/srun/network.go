@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ const (
 )
 
 type NetworkWatcher struct {
+	Policy       InterfacePolicy
 	Debounce     time.Duration
 	PollInterval time.Duration
 	Snapshot     func() (string, error)
@@ -37,7 +39,7 @@ func NewNetworkWatcher(logger Logger) *NetworkWatcher {
 func (w *NetworkWatcher) Watch(ctx context.Context) <-chan struct{} {
 	events := make(chan struct{}, 1)
 	debounce := w.Debounce
-	if debounce <= 0 {
+	if debounce < 0 {
 		debounce = DefaultNetworkEventDebounce
 	}
 
@@ -47,7 +49,10 @@ func (w *NetworkWatcher) Watch(ctx context.Context) <-chan struct{} {
 			w.logger.Logf("WARNING", "Native network watcher failed: %v; polling will continue", err)
 		}
 	}()
-	go w.watchByPolling(ctx, rawEvents)
+	// Windows shares one snapshot between native notifications and polling.
+	if runtime.GOOS != "windows" {
+		go w.watchByPolling(ctx, rawEvents)
+	}
 
 	go func() {
 		defer close(events)
@@ -85,7 +90,7 @@ func (w *NetworkWatcher) Watch(ctx context.Context) <-chan struct{} {
 				}
 				timer.Reset(debounce)
 			case <-timerChan:
-				w.logger.Logf("INFO", "Network environment changed (%s), scheduling an immediate check", lastReason)
+				w.logger.Logf("INFO", "Network environment changed (%s), requesting status check", lastReason)
 				select {
 				case events <- struct{}{}:
 				default:
@@ -131,6 +136,9 @@ func (w *NetworkWatcher) watchByPolling(ctx context.Context, events chan<- strin
 				continue
 			}
 			reason := classifyNetworkFingerprintChange(last, current)
+			for _, detail := range networkSnapshotDiff(last, current) {
+				w.logger.Logf("INFO", "Network poll: %s", detail)
+			}
 			last = current
 			w.logger.Logf("DEBUG", "Network polling watcher detected interface snapshot change: %s", reason)
 			emitNetworkEvent(ctx, events, reason)
@@ -180,6 +188,41 @@ func NetworkFingerprint() (string, error) {
 
 	sort.Strings(parts)
 	return strings.Join(parts, "\n"), nil
+}
+
+func networkSnapshotDiff(before, after string) []string {
+	old, now := parseNetworkFingerprint(before), parseNetworkFingerprint(after)
+	var changes []string
+	for key, a := range old {
+		b, ok := now[key]
+		if !ok {
+			changes = append(changes, fmt.Sprintf("interface=%q removed", key))
+			continue
+		}
+		var diff []string
+		if a.flags != b.flags {
+			diff = append(diff, fmt.Sprintf("flags=%q->%q", a.flags, b.flags))
+		}
+		if a.mtu != b.mtu {
+			diff = append(diff, fmt.Sprintf("MTU=%s->%s", a.mtu, b.mtu))
+		}
+		if a.mac != b.mac {
+			diff = append(diff, "MAC changed")
+		}
+		if a.addrs != b.addrs {
+			diff = append(diff, fmt.Sprintf("addresses=%q->%q", a.addrs, b.addrs))
+		}
+		if len(diff) > 0 {
+			changes = append(changes, fmt.Sprintf("interface=%q %s", key, strings.Join(diff, " ")))
+		}
+	}
+	for key := range now {
+		if _, ok := old[key]; !ok {
+			changes = append(changes, fmt.Sprintf("interface=%q added", key))
+		}
+	}
+	sort.Strings(changes)
+	return changes
 }
 
 func classifyNetworkFingerprintChange(oldFingerprint, newFingerprint string) string {

@@ -9,7 +9,6 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"strings"
@@ -20,11 +19,47 @@ const (
 	userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Edg/128.0.0.0"
 )
 
-var defaultHosts = []string{
-	"https://login.hdu.edu.cn",
-	"https://portal.hdu.edu.cn",
-	"http://192.168.112.30",
-	"http://192.168.112.97",
+const (
+	DefaultLoginIP       = "192.168.112.30"
+	DefaultPortalIP      = "192.168.112.97"
+	DefaultProbeTimeout  = 5 * time.Second
+	DefaultStatusTimeout = 5 * time.Second
+	requestTimeout       = 10 * time.Second
+)
+
+type Endpoints struct {
+	LoginIP       string
+	PortalIP      string
+	ProbeTimeout  time.Duration
+	StatusTimeout time.Duration
+}
+
+func (e Endpoints) Normalize() (Endpoints, error) {
+	if e.StatusTimeout < 0 {
+		return e, errors.New("status_timeout must be positive")
+	}
+	if e.StatusTimeout == 0 {
+		e.StatusTimeout = DefaultStatusTimeout
+	}
+	if e.ProbeTimeout < 0 {
+		return e, errors.New("probe_timeout must be positive")
+	}
+	if e.ProbeTimeout == 0 {
+		e.ProbeTimeout = DefaultProbeTimeout
+	}
+	if e.LoginIP == "" {
+		e.LoginIP = DefaultLoginIP
+	}
+	if e.PortalIP == "" {
+		e.PortalIP = DefaultPortalIP
+	}
+	for _, entry := range []struct{ name, value string }{{"login_ip", e.LoginIP}, {"portal_ip", e.PortalIP}} {
+		ip := net.ParseIP(entry.value)
+		if ip == nil || ip.To4() == nil || strings.Contains(entry.value, ":") {
+			return e, fmt.Errorf("%s must be an IPv4 address", entry.name)
+		}
+	}
+	return e, nil
 }
 
 var ErrNoLoginHost = errors.New("no reachable srun login host")
@@ -45,10 +80,11 @@ type noopLogger struct{}
 func (noopLogger) Logf(string, string, ...any) {}
 
 type Client struct {
-	httpClient     *http.Client
-	logger         Logger
-	rand           *rand.Rand
-	bindInterfaces []string
+	selected  *networkPath
+	paths     []*networkPath
+	logger    Logger
+	rand      *rand.Rand
+	endpoints Endpoints
 
 	Host     string
 	Username string
@@ -74,106 +110,35 @@ type challengeResponse struct {
 	ErrorMsg  string `json:"error_msg"`
 }
 
-func NewClient(username, password string, logger Logger, bindInterfaces []string) (*Client, error) {
-	if logger == nil {
-		logger = noopLogger{}
-	}
-	jar, err := cookiejar.New(nil)
+func NewClient(username, password string, logger Logger, policy InterfacePolicy, endpoints Endpoints) (*Client, error) {
+	endpoints, err := endpoints.Normalize()
 	if err != nil {
 		return nil, err
 	}
-
-	var transport http.RoundTripper
-	if len(bindInterfaces) > 0 {
-		transport = &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				var lastErr error
-				for _, ifaceName := range bindInterfaces {
-					iface, err := net.InterfaceByName(ifaceName)
-					if err != nil {
-						lastErr = fmt.Errorf("interface %s: %w", ifaceName, err)
-						continue
-					}
-					addrs, err := iface.Addrs()
-					if err != nil || len(addrs) == 0 {
-						lastErr = fmt.Errorf("interface %s: no addresses", ifaceName)
-						continue
-					}
-					// 找到第一个 IPv4 地址
-					var localIP net.IP
-					for _, addr := range addrs {
-						if ipNet, ok := addr.(*net.IPNet); ok && ipNet.IP.To4() != nil {
-							localIP = ipNet.IP
-							break
-						}
-					}
-					if localIP == nil {
-						lastErr = fmt.Errorf("interface %s: no IPv4 address", ifaceName)
-						continue
-					}
-
-					dialer := &net.Dialer{
-						LocalAddr: &net.TCPAddr{IP: localIP},
-						Timeout:   10 * time.Second,
-					}
-					conn, err := dialer.DialContext(ctx, network, addr)
-					if err == nil {
-						return conn, nil
-					}
-					lastErr = err
-				}
-				return nil, fmt.Errorf("failed to dial via any interface: %w", lastErr)
-			},
-		}
+	if logger == nil {
+		logger = noopLogger{}
 	}
-
-	// 当 transport 为 nil 时，显式使用 DefaultTransport
-	if transport == nil {
-		transport = http.DefaultTransport
+	paths, err := policy.openPaths(endpoints, logger)
+	if err != nil {
+		return nil, err
 	}
-
 	return &Client{
-		httpClient: &http.Client{
-			Jar:       jar,
-			Timeout:   10 * time.Second,
-			Transport: transport,
-		},
-		logger:         logger,
-		rand:           rand.New(rand.NewSource(time.Now().UnixNano())),
-		Username:       username,
-		Password:       password,
-		bindInterfaces: bindInterfaces,
-		n:              "200",
-		vtype:          "1",
-		encVer:         "srun_bx1",
+		paths:     paths,
+		logger:    logger,
+		rand:      rand.New(rand.NewSource(time.Now().UnixNano())),
+		Username:  username,
+		Password:  password,
+		endpoints: endpoints,
+		n:         "200",
+		vtype:     "1",
+		encVer:    "srun_bx1",
 	}, nil
 }
 
-func (c *Client) ensureHost(ctx context.Context) error {
-	if c.Host != "" {
-		return nil
+func (c *Client) Close() {
+	for _, p := range c.paths {
+		p.httpClient.CloseIdleConnections()
 	}
-	for _, host := range defaultHosts {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, host, nil)
-		if err != nil {
-			c.logger.Logf("DEBUG", "Host %s unreachable: %v", host, err)
-			continue
-		}
-		req.Header.Set("User-Agent", userAgent)
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			c.logger.Logf("DEBUG", "Host %s unreachable: %v", host, err)
-			continue
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 500 {
-			c.Host = host
-			return nil
-		}
-		c.logger.Logf("DEBUG", "Host %s returned status %s, trying next...", host, resp.Status)
-	}
-	return ErrNoLoginHost
 }
 
 func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byte, error) {
@@ -181,7 +146,13 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byt
 		return nil, err
 	}
 
-	u, err := url.Parse(c.Host + path)
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	return c.selected.getHost(ctx, c.Host, path, params)
+}
+
+func (c *networkPath) getHost(ctx context.Context, host, path string, params url.Values) ([]byte, error) {
+	u, err := url.Parse(host + path)
 	if err != nil {
 		return nil, err
 	}
@@ -195,31 +166,34 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byt
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return nil, fmt.Errorf("GET %s: %w", path, err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("GET %s: HTTP %d", path, resp.StatusCode)
+	}
+	const maxBody = 1024 * 1024
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("GET %s: %s", path, resp.Status)
+	if len(body) > maxBody {
+		return nil, fmt.Errorf("GET %s: response exceeds %d bytes", path, maxBody)
 	}
 	return body, nil
 }
 
 func decodeJSONP(body []byte, callback string, out any) error {
 	s := strings.TrimSpace(string(body))
+	s = strings.TrimSpace(strings.TrimSuffix(s, ";"))
 	prefix := callback + "("
 	if strings.HasPrefix(s, prefix) && strings.HasSuffix(s, ")") {
 		s = s[len(prefix) : len(s)-1]
-	} else {
-		start := strings.IndexByte(s, '(')
-		end := strings.LastIndexByte(s, ')')
-		if start >= 0 && end > start {
-			s = s[start+1 : end]
-		}
 	}
 	return json.Unmarshal([]byte(s), out)
 }
@@ -229,6 +203,9 @@ func nowMillis() int64 {
 }
 
 func (c *Client) GetIP(ctx context.Context) (string, error) {
+	if err := c.ensureHost(ctx); err != nil {
+		return "", err
+	}
 	var lastErr error
 	for i := 0; i < 3; i++ {
 		body, err := c.get(ctx, "/srun_portal_pc", nil)
@@ -272,7 +249,7 @@ func (c *Client) GetToken(ctx context.Context, ip string) (string, error) {
 		}
 		return "", errors.New("challenge is empty")
 	}
-	c.logger.Logf("DEBUG", "Got challenge token: %s", result.Challenge)
+	c.logger.Logf("DEBUG", "Received login challenge")
 	return result.Challenge, nil
 }
 
@@ -345,13 +322,13 @@ func (c *Client) Login(ctx context.Context) (map[string]any, error) {
 	}
 
 	if sucMsg := stringValue(result, "suc_msg"); sucMsg != "" {
-		c.logger.Logf("INFO", "Login successful: user=%s, ip=%s", c.Username, stringValue(result, "online_ip"))
+		c.logger.Logf("INFO", "Login successful")
 		return result, nil
 	}
 
 	errCode := stringValue(result, "error")
 	errMsg := stringValue(result, "error_msg")
-	c.logger.Logf("ERROR", "Login failed: code=%s, message=%s", errCode, errMsg)
+	c.logger.Logf("ERROR", "Login failed: code=%.80q", errCode)
 
 	if strings.Contains(errMsg, "BAS") || strings.Contains(errMsg, "Nas") {
 		c.logger.Logf("ERROR", "Invalid ac_id (current=%d), please check configuration", c.acid)
@@ -359,14 +336,14 @@ func (c *Client) Login(ctx context.Context) (map[string]any, error) {
 	}
 
 	if strings.Contains(errMsg, "E2901") {
-		return result, fmt.Errorf("login failed: invalid username or password for user %s", c.Username)
+		return result, errors.New("login failed: invalid username or password (E2901)")
 	}
 
 	if strings.Contains(errMsg, "E2606") {
-		return result, fmt.Errorf("login failed: user account %s is disabled", c.Username)
+		return result, errors.New("login failed: account disabled (E2606)")
 	}
 
-	return result, nil
+	return result, fmt.Errorf("login failed: unexpected response code %.80q", errCode)
 }
 
 func (c *Client) Logout(ctx context.Context) (map[string]any, error) {
@@ -406,13 +383,33 @@ func (c *Client) Logout(ctx context.Context) (map[string]any, error) {
 	if err := decodeJSONP(body, callback, &result); err != nil {
 		return nil, err
 	}
-	c.logger.Logf("INFO", "Logout result: %s (user=%s, ip=%s)", stringValue(result, "error"), username, ip)
+	c.logger.Logf("INFO", "Logout result: %.80q", stringValue(result, "error"))
 	return result, nil
 }
 
 func (c *Client) Check(ctx context.Context) (map[string]any, error) {
+	if err := c.ensureHost(ctx); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, c.endpoints.StatusTimeout)
+	defer cancel()
+	result, err := c.selected.checkHost(ctx, c.Host)
+	elapsed := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		return nil, fmt.Errorf("status query %s elapsed=%v: %w", c.Host, elapsed, err)
+	}
+	if stringValue(result, "error") == "ok" {
+		c.logger.Logf("INFO", "Status check: online elapsed=%v", elapsed)
+	} else {
+		c.logger.Logf("INFO", "Status check: not online elapsed=%v", elapsed)
+	}
+	return result, nil
+}
+
+func (c *networkPath) checkHost(ctx context.Context, host string) (map[string]any, error) {
 	callback := fmt.Sprintf("jQuery112405185119642573086_%d", nowMillis())
-	body, err := c.get(ctx, "/cgi-bin/rad_user_info", url.Values{
+	body, err := c.getHost(ctx, host, "/cgi-bin/rad_user_info", url.Values{
 		"callback": {callback},
 		"_":        {fmt.Sprint(nowMillis())},
 	})
@@ -422,12 +419,10 @@ func (c *Client) Check(ctx context.Context) (map[string]any, error) {
 
 	var result map[string]any
 	if err := decodeJSONP(body, callback, &result); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid SRun status response from %s: %w", host, err)
 	}
-	if stringValue(result, "error") == "ok" {
-		c.logger.Logf("INFO", "Status check: online (user=%s, ip=%s)", stringValue(result, "user_name"), stringValue(result, "online_ip"))
-	} else {
-		c.logger.Logf("DEBUG", "Status check: not online (%s)", stringValue(result, "error"))
+	if value, ok := result["error"].(string); !ok || strings.TrimSpace(value) == "" {
+		return nil, fmt.Errorf("invalid SRun status response from %s: missing error string", host)
 	}
 	return result, nil
 }

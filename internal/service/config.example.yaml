@@ -4,20 +4,33 @@
 username: "your_username"
 password: "your_password"
 
-# 状态检查间隔（默认: 2m，支持: 30s, 1m, 5m, 10m 等）
+# 认证入口的内网 IPv4 地址，省略或留空时使用以下默认值
+login_ip: "192.168.112.30"  # 教学区
+portal_ip: "192.168.112.97" # 生活区
+probe_timeout: "5s" # 两个入口并行探测的总超时
+status_timeout: "5s" # 选定入口后查询在线状态的超时
+
+# 每次检查结束后重新计时，网络变化可提前触发检查
 check_interval: "2m"
 
 # 登出/登录刷新间隔（默认: 6h，支持: 1h, 12h, 24h 等，设为 0 可关闭）
-refresh_interval: "6h"
-
-# 是否只检查一次（默认: false，设为 true 时执行一次检查后退出）
-once: false
+refresh_interval: "0"
 
 # 是否启用网络环境变化检测（默认: false）
 # 笔记本等经常切换网络的设备可设为 true；常驻校园网设备保持 false 即可。
 network_detection: false
 
-# 绑定网卡名称列表（可选，指定后HTTP请求将通过指定网卡发送，忽略默认路由）
+# 登录退避与网络事件
+login_backoff: ["30s", "1m", "2m", "4m", "8m", "10m"] # 首项为最短间隔，末项重复
+network_debounce: "1s"       # 最后一次网络通知后等待的时间
+network_min_interval: "10s"  # 正常检查结束后，丢弃此时间内的网络事件
+network_poll_interval: "10s" # 本机网卡快照轮询间隔，省略时为 2s
+unreachable_interval: "10m"  # 所有入口不可达时的定时检查间隔，网络事件可立即唤醒
+
+# system 跟随系统路由，auto 并行探测所有可用 IPv4 网卡，manual 仅探测列表中的网卡
+# 省略此项时，有非空 bind_interfaces 列表则使用 manual，否则使用 system
+interface_mode: "auto"
+# 仅 manual 模式需要，列表越靠前优先级越高
 # bind_interfaces:
 #   - "Wi-Fi"
 #   - "eth0"
@@ -28,7 +41,7 @@ log:
   console_level: "info"
   # 文件日志级别（默认: debug，可选: debug, info, warn, error）
   file_level: "debug"
-  # 日志文件路径（默认: srun_login.log）
+  # 相对路径以可执行文件所在目录为准，省略时为 hdu-srun-login.log
   log_file: "hdu_srun_login.log"
   # 日志文件最大大小（MB，默认: 10）
   max_size_mb: 10

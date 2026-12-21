@@ -42,6 +42,13 @@ func TestNetworkWatcherPollingDetectsSnapshotChanges(t *testing.T) {
 	}
 }
 
+func TestNetworkSnapshotDiff(t *testing.T) {
+	got := networkSnapshotDiff("6|WLAN|up|1500|aa:bb|10.0.0.1/24", "6|WLAN|up|1500|cc:dd|10.0.0.2/24")
+	if len(got) != 1 || got[0] != `interface="6|WLAN" MAC changed addresses="10.0.0.1/24"->"10.0.0.2/24"` {
+		t.Fatal(got)
+	}
+}
+
 func TestClassifyNetworkFingerprintChange(t *testing.T) {
 	base := "1|eth0|up|1500|aa:bb|10.0.0.1/24"
 

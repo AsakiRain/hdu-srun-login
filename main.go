@@ -45,14 +45,24 @@ func (l *srunLogger) Logf(level string, format string, args ...any) {
 
 // Config represents the configuration file structure
 type Config struct {
-	Username         string    `yaml:"username" json:"username"`
-	Password         string    `yaml:"password" json:"password"`
-	CheckInterval    string    `yaml:"check_interval" json:"check_interval"`
-	RefreshInterval  string    `yaml:"refresh_interval" json:"refresh_interval"`
-	Once             bool      `yaml:"once" json:"once"`
-	NetworkDetection bool      `yaml:"network_detection" json:"network_detection"`
-	BindInterfaces   []string  `yaml:"bind_interfaces" json:"bind_interfaces"`
-	Log              LogConfig `yaml:"log" json:"log"`
+	LoginBackoff        []string  `yaml:"login_backoff" json:"login_backoff"`
+	NetworkDebounce     string    `yaml:"network_debounce" json:"network_debounce"`
+	NetworkMinInterval  string    `yaml:"network_min_interval" json:"network_min_interval"`
+	NetworkPollInterval string    `yaml:"network_poll_interval" json:"network_poll_interval"`
+	UnreachableInterval string    `yaml:"unreachable_interval" json:"unreachable_interval"`
+	InterfaceMode       string    `yaml:"interface_mode" json:"interface_mode"`
+	ProbeTimeout        string    `yaml:"probe_timeout" json:"probe_timeout"`
+	StatusTimeout       string    `yaml:"status_timeout" json:"status_timeout"`
+	LoginIP             string    `yaml:"login_ip" json:"login_ip"`
+	PortalIP            string    `yaml:"portal_ip" json:"portal_ip"`
+	Username            string    `yaml:"username" json:"username"`
+	Password            string    `yaml:"password" json:"password"`
+	CheckInterval       string    `yaml:"check_interval" json:"check_interval"`
+	RefreshInterval     string    `yaml:"refresh_interval" json:"refresh_interval"`
+	Once                bool      `yaml:"once" json:"once"`
+	NetworkDetection    bool      `yaml:"network_detection" json:"network_detection"`
+	BindInterfaces      []string  `yaml:"bind_interfaces" json:"bind_interfaces"`
+	Log                 LogConfig `yaml:"log" json:"log"`
 }
 
 // LogConfig represents the logger configuration
@@ -70,7 +80,11 @@ type LogConfig struct {
 func DefaultConfig() Config {
 	return Config{
 		CheckInterval:   "2m",
+		ProbeTimeout:    srun.DefaultProbeTimeout.String(),
+		StatusTimeout:   srun.DefaultStatusTimeout.String(),
 		RefreshInterval: "6h",
+		LoginIP:         srun.DefaultLoginIP,
+		PortalIP:        srun.DefaultPortalIP,
 		Log: LogConfig{
 			ConsoleLevel: "info",
 			FileLevel:    "debug",
@@ -108,14 +122,96 @@ func parseConfig(path string) (Config, error) {
 		}
 	}
 
+	if cfg.LoginIP == "" {
+		cfg.LoginIP = srun.DefaultLoginIP
+	}
+	if cfg.PortalIP == "" {
+		cfg.PortalIP = srun.DefaultPortalIP
+	}
 	return cfg, nil
 }
 
-func validateConfig(cfg Config) error {
-	if cfg.Username == "" || cfg.Password == "" {
-		return errors.New("config must include username and password")
+func (cfg Config) interfacePolicy() srun.InterfacePolicy {
+	return srun.InterfacePolicy{Mode: cfg.InterfaceMode, Names: cfg.BindInterfaces}
+}
+
+type runtimeOptions struct {
+	srun.Endpoints
+	backoff                                          []time.Duration
+	debounce, minInterval, pollInterval, unreachable time.Duration
+}
+
+func (cfg Config) timingOptions() (runtimeOptions, error) {
+	o := runtimeOptions{backoff: srun.DefaultLoginBackoff(), debounce: srun.DefaultNetworkEventDebounce,
+		minInterval: 10 * time.Second, pollInterval: srun.DefaultNetworkPollInterval, unreachable: srun.DefaultUnreachableCheckInterval}
+	for _, field := range []struct {
+		name, value string
+		target      *time.Duration
+		allowZero   bool
+	}{
+		{"network_debounce", cfg.NetworkDebounce, &o.debounce, true},
+		{"network_min_interval", cfg.NetworkMinInterval, &o.minInterval, true},
+		{"network_poll_interval", cfg.NetworkPollInterval, &o.pollInterval, false},
+		{"unreachable_interval", cfg.UnreachableInterval, &o.unreachable, false},
+	} {
+		if field.value == "" {
+			continue
+		}
+		d, err := time.ParseDuration(field.value)
+		if err != nil || d < 0 || (d == 0 && !field.allowZero) {
+			return o, fmt.Errorf("invalid %s duration %q", field.name, field.value)
+		}
+		*field.target = d
 	}
-	return nil
+	if cfg.LoginBackoff != nil {
+		if len(cfg.LoginBackoff) == 0 {
+			return o, errors.New("login_backoff must contain at least one duration")
+		}
+		o.backoff = make([]time.Duration, len(cfg.LoginBackoff))
+		for i, v := range cfg.LoginBackoff {
+			d, err := time.ParseDuration(v)
+			if err != nil || d <= 0 || (i > 0 && d < o.backoff[i-1]) {
+				return o, fmt.Errorf("login_backoff[%d] must be positive and no shorter than the previous duration", i)
+			}
+			o.backoff[i] = d
+		}
+	}
+	return o, nil
+}
+
+func validateConfig(cfg Config) (runtimeOptions, error) {
+	opts, err := cfg.timingOptions()
+	if err != nil {
+		return opts, err
+	}
+	opts.Endpoints = srun.Endpoints{LoginIP: cfg.LoginIP, PortalIP: cfg.PortalIP}
+	if cfg.Username == "" || cfg.Password == "" {
+		return opts, errors.New("config must include username and password")
+	}
+	if err := cfg.interfacePolicy().Validate(); err != nil {
+		return opts, err
+	}
+	opts.ProbeTimeout, err = parseTimeout("probe_timeout", cfg.ProbeTimeout)
+	if err != nil {
+		return opts, err
+	}
+	opts.StatusTimeout, err = parseTimeout("status_timeout", cfg.StatusTimeout)
+	if err != nil {
+		return opts, err
+	}
+	opts.Endpoints, err = opts.Endpoints.Normalize()
+	return opts, err
+}
+
+func parseTimeout(name, value string) (time.Duration, error) {
+	if value == "" {
+		return 0, nil
+	}
+	timeout, err := time.ParseDuration(value)
+	if err != nil || timeout <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration such as 5s", name)
+	}
+	return timeout, nil
 }
 
 func loadConfig(path string) (Config, error) {
@@ -123,7 +219,8 @@ func loadConfig(path string) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	return cfg, validateConfig(cfg)
+	_, err = validateConfig(cfg)
+	return cfg, err
 }
 
 func resolveLogFile(logFile string) string {
@@ -241,14 +338,10 @@ func runWithContext(ctx context.Context, configPath string, once bool, flagCheck
 		sLog.Logf("ERROR", "load config failed: %v", err)
 		return fmt.Errorf("load config: %w", err)
 	}
-	if err := validateConfig(cfg); err != nil {
+	opts, err := validateConfig(cfg)
+	if err != nil {
 		sLog.Logf("ERROR", "invalid config %s: %v", configPath, err)
 		return err
-	}
-
-	// 命令行参数覆盖配置文件
-	if once {
-		once = true
 	}
 
 	checkInterval, _ := time.ParseDuration(cfg.CheckInterval)
@@ -265,9 +358,11 @@ func runWithContext(ctx context.Context, configPath string, once bool, flagCheck
 		refreshInterval = flagRefreshInterval
 	}
 
-	sLog.Logf("INFO", "Process started (config: %s, check: %v, refresh: %v, once: %v, network_detection: %v, bind_interfaces: %v)", configPath, checkInterval, refreshInterval, once, cfg.NetworkDetection, cfg.BindInterfaces)
+	sLog.Logf("INFO", "Process started (config: %s, check: %v, refresh: %v, once: %v, network_detection: %v, interface_mode: %s, bind_interfaces: %v)", configPath, checkInterval, refreshInterval, once, cfg.NetworkDetection, cfg.interfacePolicy().EffectiveMode(), cfg.BindInterfaces)
 
-	runner := srun.NewRunner(srun.Auth{Username: cfg.Username, Password: cfg.Password}, sLog, cfg.BindInterfaces)
+	sLog.Logf("INFO", "Timeouts: probe=%v status=%v", opts.ProbeTimeout, opts.StatusTimeout)
+	sLog.Logf("INFO", "Timing: login_backoff=%v network_debounce=%v network_min_interval=%v network_poll_interval=%v unreachable_interval=%v", opts.backoff, opts.debounce, opts.minInterval, opts.pollInterval, opts.unreachable)
+	runner := srun.NewRunner(srun.Auth{Username: cfg.Username, Password: cfg.Password}, sLog, cfg.interfacePolicy(), opts.Endpoints, opts.backoff)
 
 	if once {
 		if err := runner.Check(ctx); err != nil {
@@ -280,18 +375,24 @@ func runWithContext(ctx context.Context, configPath string, once bool, flagCheck
 	var networkEvents <-chan struct{}
 	if cfg.NetworkDetection {
 		sLog.Logf("INFO", "Network environment detection enabled")
-		networkEvents = srun.NewNetworkWatcher(sLog).Watch(ctx)
+		watcher := srun.NewNetworkWatcher(sLog)
+		watcher.Policy = cfg.interfacePolicy()
+		watcher.Debounce = opts.debounce
+		watcher.PollInterval = opts.pollInterval
+		networkEvents = watcher.Watch(ctx)
 	} else {
 		sLog.Logf("INFO", "Network environment detection disabled; using scheduled checks only")
 	}
 	scheduler := &srun.Scheduler{
 		Check:               runner.Check,
+		LoginRetryAt:        runner.LoginRetryAt,
 		Refresh:             runner.Refresh,
 		Network:             networkEvents,
+		NetworkMinInterval:  opts.minInterval,
 		Logger:              sLog,
 		CheckInterval:       checkInterval,
 		RefreshInterval:     refreshInterval,
-		UnreachableInterval: srun.DefaultUnreachableCheckInterval,
+		UnreachableInterval: opts.unreachable,
 	}
 	scheduler.Run(ctx)
 	return nil
